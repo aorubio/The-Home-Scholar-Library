@@ -1,0 +1,982 @@
+<!--
+templates/gallery_viewer.html
+==============================
+Real template for pipeline.viewers.render_gallery_page() -- consumed via
+plain double-brace-token substitution (pipeline.viewers._substitute()),
+same convention as every other *.html file in this folder.
+
+CAUTION (BUGLIST fix -- this is what broke slideshow/full screen mode
+site-wide): every token is substituted via plain str.replace() on the
+literal substring, not a real templating engine -- so writing a token's
+double-brace spelling in PROSE (e.g. mentioning the preview-widget
+script's token by name in a comment, to refer to it in prose rather than
+to mark a real substitution point) gets clobbered by that same replace()
+call exactly like a real substitution point does. That's what happened
+here: a JS comment below the preview-widget script's real substitution
+point used to reference that same token a second time by its literal
+spelling, so _substitute() spliced the entire preview-widget script into
+the middle of that comment, turning the comment's remaining text into
+live (and broken) JS -- a script-tag-wide SyntaxError that silently
+aborted every listener this page wires up after it (mode toggle,
+slideshow, full screen, keyboard nav). Same caveat as
+templates/library_index.html's own header comment -- spell a token out
+some other way in prose (as this file now does) instead of its literal
+double-brace form.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>History of the Crusades - Abridged - Home Scholar Library</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/The-Home-Scholar-Library/assets/css/site.css">
+<style>
+
+
+  /* font-family reads the shared --site-font custom property (config.
+     SITE_FONT_FAMILY) -- affects this shared chrome (breadcrumb,
+     general body text) on BOTH pages that use _SHARED_STYLE.
+     Deliberately does NOT touch fbundle_viewer_live.html's own quote-
+     card typography (.fbundle-text-block/.fbundle-mark etc., Iowan Old
+     Style/Palatino/Georgia) -- those set their own font-family at
+     higher specificity and stay locked to that already-completed
+     design regardless of this value, same "leave the deliberate
+     typography alone" rule the home page's hero gets. */
+  body { font-family: var(--site-font, system-ui, sans-serif); max-width: 60rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  .breadcrumb { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.5rem; }
+  .breadcrumb a { color: var(--muted); }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .top-row-left { display: flex; align-items: center; gap: 12px; }
+  h1 { margin-top: 0; }
+  .btn { display: inline-block; padding: 8px 16px; border-radius: 6px; background: var(--accent); color: #fff;
+         text-decoration: none; font-size: 0.9rem; border: none; cursor: pointer; }
+  .btn:hover { filter: brightness(0.9); }
+  .btn[disabled] { opacity: 0.5; cursor: not-allowed; }
+  .btn.secondary { background: var(--card-bg); color: var(--fg); border: 1px solid var(--border); }
+  .btn.secondary:hover { filter: none; background: var(--border); }
+
+  /* CRITICAL: every hidden-toggled overlay/panel on both viewer pages
+     (gallery's #preview-overlay/.gallery-slideshow/.slideshow-nav-group,
+     fbundle's .fbundle-author-row/.fbundle-thumbs) also sets its own
+     `display:` rule for when it's SHOWN -- which ties in specificity
+     with the browser's built-in `[hidden]{display:none}` rule, and
+     author CSS loaded after the UA stylesheet wins that tie. This is
+     the actual, full explanation for the original bug report, "gallery
+     page opens with 'Preparing download...' visible": that one rule
+     previously lived only in PREVIEW_WIDGET_STYLE (catalog_renderer's
+     node-page template) -- it was never in THIS shared style, which is
+     the only stylesheet _page_shell()-based pages (gallery, fbundle)
+     actually use, so the gallery page's own #zip-progress element --
+     `display: flex` + `hidden` in the markup -- was visible from first
+     paint on every gallery page the whole time. !important beats the
+     tie unconditionally, so this belongs here, not just in the module
+     that happened to need it first. (#zip-progress itself no longer
+     exists -- build_design.md §8.2.6, resolved 2026-09-11, retired the
+     client-side JSZip "download all" it belonged to, see pipeline/
+     gallery_zips.py and pipeline/templates/gallery_viewer.html -- but
+     this rule stays load-bearing for every other hidden-toggled element
+     still listed above, so the history here is kept, not deleted.) */
+  [hidden] { display: none !important; }
+
+  :root { --bg: #fdfdfc; --fg: #222; --muted: #666; --card-bg: #f7f7f5; --border: #ddd; --accent: #1a5fb4; }
+  [data-theme="dark"] { --bg: #16171a; --fg: #e8e8e6; --muted: #9a9a96; --card-bg: #212226; --border: #3a3b3f; --accent: #6ea3e0; }
+  [data-theme="library"] { --bg: #f4ecd8; --fg: #3b2f22; --muted: #7a6a55; --card-bg: #ece0c4; --border: #cdbb92; --accent: #8c3b2e; }
+  html, body { background: var(--bg); color: var(--fg); }
+  a { color: var(--accent); }
+
+
+
+
+  .preview-thumb { position: relative; display: inline-block; line-height: 0; }
+  .thumb-img { cursor: zoom-in; }
+  .thumb-dl { position: absolute; right: 4px; bottom: 4px; background: rgba(0,0,0,0.6); color: #fff;
+              width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center;
+              justify-content: center; text-decoration: none; font-size: 0.8rem; line-height: 1;
+              cursor: pointer; }
+  .thumb-dl:hover { background: rgba(0,0,0,0.85); }
+  .thumb-dl.downloading { opacity: 0.6; pointer-events: none; }
+
+  /* Fixed, centered preview that fades + scales in over a darkening
+     backdrop -- matching the reference catalog design (uploaded
+     catalog.html) rather than the earlier flat, abrupt-show/hide
+     modal. Driven by a CSS class (not the `hidden` attribute), since
+     `display` can't be transitioned -- opacity/visibility/transform
+     can. This also sidesteps the earlier `[hidden]` vs `display:`
+     specificity bug entirely for this element: nothing here sets its
+     own `display`, so there's no UA-stylesheet tie to lose.
+
+     pointer-events: none ALWAYS (never `auto`, even while .visible) --
+     this isn't cosmetic, it's load-bearing. Once shown, this overlay
+     sits on top of the very tile the mouse is still resting on; if it
+     accepted pointer events, the browser would treat the tile as
+     "left" the instant the overlay appeared (it's now the topmost
+     element under the cursor) even though the mouse never moved --
+     which immediately fired this module's own mouseleave handler and
+     hid the preview it had just shown. Confirmed directly: instrumented
+     logging caught `mouseleave` firing ~1s after `mouseenter`, exactly
+     when the dwell timer completed and the overlay appeared -- that's
+     what "flickers and doesn't show until repositioning the mouse" was.
+     The reference design had this right from the start (`.preview {
+     pointer-events: none; }`, permanently) -- this was lost when
+     adapting it. Dismissal relies entirely on the tile's own
+     mouseleave now (move the mouse away -> hides), not a click on the
+     overlay, since pointer-events: none means the overlay can never
+     receive a click in the first place. */
+  .preview-overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+                      background: rgba(20,16,12,0); opacity: 0; visibility: hidden; pointer-events: none;
+                      transition: opacity 0.12s ease, background 0.12s ease, visibility 0s linear 0.12s;
+                      z-index: 200; }
+  .preview-overlay.visible { background: rgba(20,16,12,0.55); opacity: 1; visibility: visible;
+                              transition: opacity 0.12s ease, background 0.12s ease; }
+  .preview-overlay img { max-width: 92vw; max-height: 92vh; width: auto; height: auto;
+                          object-fit: contain; background: var(--card-bg, #fff); border: 4px solid var(--card-bg, #fff);
+                          box-shadow: 0 20px 60px rgba(0,0,0,0.5); transform: scale(0.97);
+                          transition: transform 0.12s ease; }
+  .preview-overlay.visible img { transform: scale(1); }
+
+  /* Bug fix (see module docstring): `[hidden]` and a plain class
+     selector both have specificity (0,1,0); author CSS loaded after the
+     UA stylesheet wins that tie, so any `hidden`-toggled element that
+     also sets its own `display:` stays visible without this override.
+     !important beats the tie unconditionally regardless of order/
+     specificity. Still needed here for OTHER hidden-toggled elements
+     on pages that include this stylesheet (.preview-overlay itself no
+     longer relies on `hidden` -- see above). */
+  [hidden] { display: none !important; }
+
+
+
+  :root { --site-font: 'EB Garamond', Georgia, serif; }
+  .site-nav { display: flex; align-items: center; gap: 18px; padding: 10px 0 16px; font-family: var(--site-font); flex-wrap: wrap; }
+  .site-nav-home { color: #1a5fb4; text-decoration: none; font-size: 0.85rem; font-weight: 600; flex: 0 0 auto; white-space: nowrap; }
+  .site-nav-home:hover { text-decoration: underline; }
+  .site-pages-nav { display: flex; align-items: center; gap: 14px; flex: 0 1 auto; flex-wrap: wrap; }
+  .site-pages-nav a { color: #444; text-decoration: none; font-size: 0.85rem; white-space: nowrap; }
+  .site-pages-nav a:hover { color: #1a5fb4; text-decoration: underline; }
+  .site-search { position: relative; flex: 1 1 auto; max-width: 360px; margin-left: auto; }
+  .site-search input { width: 100%; box-sizing: border-box; padding: 6px 10px; font-size: 0.85rem;
+                        border: 1px solid #ccc; border-radius: 6px; font-family: inherit; }
+  .site-search-results { position: absolute; top: 100%; left: 0; right: 0; margin-top: 4px; background: #fff;
+                          border: 1px solid #ddd; border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,0.12);
+                          max-height: 320px; overflow-y: auto; z-index: 50; }
+  .site-search-results:empty { display: none; }
+  .site-search-result { display: block; padding: 7px 10px; font-size: 0.85rem; color: #222; text-decoration: none; border-bottom: 1px solid #f0f0f0; }
+  .site-search-result:last-child { border-bottom: none; }
+  .site-search-result:hover { background: #f4f6fa; }
+  .site-search-result-path { display: block; font-size: 0.72rem; color: #888; margin-top: 1px; }
+  .site-search-empty { padding: 8px 10px; font-size: 0.8rem; color: #888; }
+  /* Gutenberg Select search-result pill + outgoing-link glyph
+     (gs_library_design.md §8) -- a GS hit's own url leaves the site, so
+     this marks that visually before the click, same reasoning as the
+     outgoing-arrow treatment gs_index.html's own row links get. */
+  .site-search-result-gs-pill { display: inline-block; margin-left: 6px; font-size: 0.68rem; font-weight: 600;
+    padding: 1px 7px; border-radius: 999px; background: #f1e9da; color: #7a5a1e; vertical-align: middle; }
+  @media (max-width: 600px) {
+    .site-nav { gap: 10px 14px; }
+    .site-pages-nav { gap: 10px 14px; }
+    .site-search { flex: 1 1 100%; max-width: none; margin-left: 0; }
+  }
+
+
+  /* Sticky top toolbar -- mode toggle, then Prev/Next (slideshow only),
+     then download buttons, in that order per the fix request. Sticky so
+     it can never itself shift, and Prev/Next living HERE (not inside
+     the image area) is what stops them shifting between slides of
+     different aspect ratio -- the old layout put them inside a flex row
+     that grew/shrank with the image's own height. */
+  .gallery-toolbar { position: sticky; top: 0; background: var(--bg); z-index: 20;
+                      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+                      margin: 0 0 1.5rem; padding: 0.5rem 0; border-bottom: 1px solid var(--border); }
+  .mode-toggle, .slideshow-nav-group { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .mode-toggle-btn { background: var(--card-bg); border: none; padding: 6px 14px; font-size: 0.85rem; color: var(--muted); cursor: pointer; }
+  .mode-toggle-btn + .mode-toggle-btn { border-left: 1px solid var(--border); }
+  .mode-toggle-btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .slideshow-nav-btn { background: var(--card-bg); border: none; padding: 6px 14px; font-size: 0.85rem; color: var(--fg); cursor: pointer; }
+  .slideshow-nav-btn + .slideshow-nav-btn { border-left: 1px solid var(--border); }
+  .slideshow-nav-btn:hover { filter: brightness(0.95); }
+
+  /* Auto-play (BUGLIST fix -- new): round-robins the slideshow every N
+     seconds. One shared timer/interval-length drives BOTH this inline
+     control cluster and full screen's own mirrored one below (.fs-
+     autoplay-group) -- see the JS block's own comment on why full
+     screen needs its own copy of these controls rather than reusing
+     these (its overlay covers the toolbar entirely, and can be entered
+     straight from Grid mode). Only shown in Slideshow mode, same as
+     .slideshow-nav-group right above it. */
+  .autoplay-group { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--border);
+    border-radius: 6px; padding: 0 4px 0 2px; background: var(--card-bg); }
+  .autoplay-btn { background: transparent; border: none; padding: 6px 8px; font-size: 0.85rem; color: var(--fg); cursor: pointer; white-space: nowrap; }
+  .autoplay-btn[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
+  .autoplay-seconds-label { display: inline-flex; align-items: center; gap: 4px; font-size: 0.8rem; color: var(--muted); white-space: nowrap; padding-right: 4px; }
+  .autoplay-seconds-input { width: 3em; padding: 3px 4px; font: inherit; font-size: 0.85rem;
+    border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--fg); }
+
+  .gallery-downloads { display: inline-flex; gap: 8px; margin-left: auto; }
+  /* build_design.md §8.2.6's gallery-zip HANDOFF, resolved 2026-09-11:
+     these are now plain <a> links to pipeline.gallery_zips' pre-built
+     zips (RETIRED: client-side JSZip assembly, see the JS block below's
+     own comment) -- `.thumb-dl` underneath for the real fetch-to-blob
+     click handler (pipeline.viewers.preview_widget_script(), same as
+     every other `.thumb-dl` on the site), but `.thumb-dl`'s own base
+     rule is an absolutely-positioned 22px corner icon meant to sit on a
+     thumbnail tile, not an inline toolbar button -- this override wins
+     on specificity (three classes vs. one) and resets it back to a
+     normal `.btn.secondary`-styled button, same "two-class override"
+     precedent as the hero-row card's own `.thumb-dl.btn-feature-download`
+     (pipeline/catalog_renderer.py). A disabled (zip not yet available)
+     button gets aria-disabled + no pointer-events instead of being
+     omitted, so the toolbar's layout never shifts based on which zips
+     happen to exist yet. */
+  .thumb-dl.btn.secondary { position: static; width: auto; height: auto; }
+  .gallery-downloads .btn[aria-disabled="true"] { opacity: 0.5; pointer-events: none; cursor: default; }
+
+  @media (max-width: 600px) {
+    .gallery-toolbar { gap: 8px; }
+    .slideshow-nav-group, .autoplay-group, .gallery-downloads { flex: 1 1 100%; margin-left: 0; }
+    .autoplay-group { justify-content: center; }
+    .gallery-downloads { justify-content: flex-start; }
+    .gallery-downloads .btn { flex: 1 1 auto; text-align: center; }
+  }
+
+  .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .gallery-grid .preview-thumb, .gallery-grid .thumb-img { width: 100%; }
+  .gallery-grid .thumb-img { aspect-ratio: 1 / 1; object-fit: cover; border-radius: 6px; display: block; }
+
+  /* Fixed-height frame -- image sizes vary (portrait/landscape), but the
+     frame itself never does, so nothing below/around it shifts. */
+  .gallery-slideshow { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; }
+  .slideshow-frame { height: 65vh; width: 100%; display: flex; align-items: center; justify-content: center; }
+  .slideshow-frame img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .slideshow-caption { font-size: 0.9rem; color: var(--muted); }
+
+  /* Full screen mode -- image only, title on top, nav buttons pinned to
+     the extreme screen edges (position: fixed, not flowing next to the
+     image), so they never shift as portrait/landscape images swap in --
+     "without moving image to image". Its own black backdrop rather than
+     the theme's --bg, since this is meant to be a distraction-free
+     image view, not a themed page. */
+  .fullscreen-view { position: fixed; inset: 0; z-index: 500; background: #000;
+                      display: flex; align-items: center; justify-content: center; }
+  .fs-caption { position: absolute; top: 20px; left: 0; right: 0; text-align: center;
+                color: #eee; font-size: 0.9rem; letter-spacing: 0.02em; pointer-events: none; }
+  .fs-image { max-width: 92vw; max-height: 88vh; object-fit: contain; }
+  .fs-nav { position: fixed; top: 0; bottom: 0; width: 15%; min-width: 56px; border: none;
+             background: transparent; color: rgba(255,255,255,0.6); font-size: 3rem; cursor: pointer;
+             transition: background 0.15s ease, color 0.15s ease; }
+  .fs-nav:hover { background: rgba(255,255,255,0.08); color: #fff; }
+  .fs-nav-prev { left: 0; }
+  .fs-nav-next { right: 0; }
+
+  /* Full screen's own auto-play controls -- mirrors .autoplay-group
+     above (same shared JS state) since this overlay covers the toolbar
+     entirely and can be entered directly from Grid mode. Bottom-center,
+     dimmed-glass look consistent with the theme's dark full screen
+     backdrop rather than the light toolbar style used above. */
+  .fs-autoplay-group { position: fixed; bottom: 22px; left: 0; right: 0; z-index: 501;
+    display: flex; align-items: center; justify-content: center; gap: 10px; pointer-events: none; }
+  .fs-autoplay-group > * { pointer-events: auto; }
+  .fs-autoplay-btn { background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.35);
+    border-radius: 6px; padding: 7px 14px; font-size: 0.85rem; color: #eee; cursor: pointer; white-space: nowrap; }
+  .fs-autoplay-btn:hover { background: rgba(255,255,255,0.2); }
+  .fs-autoplay-btn[aria-pressed="true"] { background: rgba(255,255,255,0.3); color: #fff; }
+  .fs-autoplay-seconds-label { display: inline-flex; align-items: center; gap: 4px; font-size: 0.8rem; color: #ddd; white-space: nowrap; }
+  .fs-autoplay-seconds-input { width: 3em; padding: 3px 4px; font: inherit; font-size: 0.85rem;
+    border: 1px solid rgba(255,255,255,0.35); border-radius: 4px; background: rgba(0,0,0,0.45); color: #fff; }
+
+  /* RETIRED (build_design.md §8.2.6, resolved 2026-09-11): the
+     .zip-progress-overlay/.zip-progress-box rules that used to live
+     here styled the client-side JSZip "preparing download" progress
+     bar + cancel button -- gone along with the JS that used them, see
+     the gallery-downloads links above and the script block below. */
+
+</style>
+</head>
+<body>
+<div class="site-nav"><a class="site-nav-home" href="/The-Home-Scholar-Library/">&#9738; Home</a><nav class="site-pages-nav"><a href="/The-Home-Scholar-Library/library/">Browse Library</a><a href="/The-Home-Scholar-Library/about.html">About</a><a href="/The-Home-Scholar-Library/contact.html">Contact</a><a href="/The-Home-Scholar-Library/faq.html">FAQ</a><a href="/The-Home-Scholar-Library/software.html">Software</a></nav><div class="site-search"><input type="search" class="site-search-input" placeholder="Search the library&hellip;" aria-label="Search the library" autocomplete="off"><div class="site-search-results" role="listbox"></div></div></div>
+<div class="top-row">
+  <div class="breadcrumb"><a href="/The-Home-Scholar-Library/library/">Home Scholar Library</a> / <a href="/The-Home-Scholar-Library/library/Michaud%2C%20Joseph-Francois/">Michaud, Joseph-Francois</a> / <a href="/The-Home-Scholar-Library/library/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/">History of the Crusades - Abridged</a></div>
+  <button type="button" class="btn secondary theme-toggle" id="theme-toggle" data-default="dark" data-alt="light" data-to-alt-label="☀️ Light mode" data-to-default-label="🌙 Dark mode"><span id="theme-toggle-label">☀️ Light mode</span></button>
+</div>
+<h1>History of the Crusades - Abridged</h1>
+
+<div class="gallery-toolbar">
+  <div class="mode-toggle" role="group" aria-label="Gallery view">
+    <button type="button" class="mode-toggle-btn" data-mode="grid" aria-pressed="true">Grid</button>
+    <button type="button" class="mode-toggle-btn" data-mode="slideshow" aria-pressed="false">Slideshow</button>
+  </div>
+  <button type="button" class="btn secondary" id="fullscreen-toggle">⛶ Full Screen</button>
+  <div class="slideshow-nav-group" id="slideshow-nav" hidden>
+    <button type="button" class="slideshow-nav-btn" id="ss-prev">← Prev</button>
+    <button type="button" class="slideshow-nav-btn" id="ss-next">Next →</button>
+  </div>
+  <div class="autoplay-group" id="autoplay-group" hidden>
+    <button type="button" class="autoplay-btn" id="ss-autoplay-toggle" aria-pressed="false">▶ Auto-play</button>
+    <label class="autoplay-seconds-label" for="ss-autoplay-seconds">every
+      <input type="number" class="autoplay-seconds-input" id="ss-autoplay-seconds"
+             min="1" max="60" step="1" value="4" aria-label="Seconds between slides">s</label>
+  </div>
+  <div class="gallery-downloads">
+    <a class="thumb-dl btn secondary" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip" download="1600px_gallery.zip">Download all (high-res)</a>
+    <a class="thumb-dl btn secondary" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip" download="_thmb.zip">Download all (low-res)</a>
+  </div>
+</div>
+
+<div id="gallery-grid" class="gallery-grid"><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_12a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_12a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_12a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_12a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_12a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_12a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_27a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_27a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_27a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_27a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_27a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_27a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_33b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_41a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_41a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_41a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_41a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_41a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_41a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_60b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_67b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_105a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_105a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_105a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_105a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_105a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_105a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_109a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_109a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_109a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_109a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_109a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_109a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_116b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_171b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_202a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_202a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_202a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_202a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_202a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_202a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_205b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_265a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_265a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_265a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_265a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_265a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_265a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_291b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_307a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_307a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_307a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_307a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_307a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_307a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379a.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379a.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379a.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379a.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379a.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379a.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379b.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379b.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379b.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379b.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379b.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379b.jpg" title="Download">⤓</a></span><span class="preview-thumb" data-full="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379d.jpg" data-name="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379d.jpg"><img class="thumb-img thumb-img" src="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379d.jpg" alt="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379d.jpg"><a class="thumb-dl" href="https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379d.jpg" download="Histoire_des_croisades___abrégée_[...]Michaud_Joseph-François_bpt6k6543243w_379d.jpg" title="Download">⤓</a></span></div>
+
+<div id="gallery-slideshow" class="gallery-slideshow" hidden>
+  <div class="slideshow-caption" id="ss-caption"></div>
+  <div class="slideshow-frame"><img id="ss-image" src="" alt=""></div>
+</div>
+
+<div id="fullscreen-view" class="fullscreen-view" hidden>
+  <div class="fs-caption" id="fs-caption"></div>
+  <button type="button" class="fs-nav fs-nav-prev" id="fs-prev" aria-label="Previous">‹</button>
+  <img id="fs-image" class="fs-image" src="" alt="">
+  <button type="button" class="fs-nav fs-nav-next" id="fs-next" aria-label="Next">›</button>
+  <div class="fs-autoplay-group">
+    <button type="button" class="fs-autoplay-btn" id="fs-autoplay-toggle" aria-pressed="false">▶ Auto-play</button>
+    <label class="fs-autoplay-seconds-label" for="fs-autoplay-seconds">every
+      <input type="number" class="fs-autoplay-seconds-input" id="fs-autoplay-seconds"
+             min="1" max="60" step="1" value="4" aria-label="Seconds between slides">s</label>
+  </div>
+</div>
+
+<div id="preview-overlay" class="preview-overlay"><img id="preview-img" src="" alt=""></div>
+
+<script>
+
+(function() {
+  var HOVER_DELAY_MS = 700;
+  var overlay = document.getElementById("preview-overlay");
+  var overlayImg = document.getElementById("preview-img");
+  if (!overlay || !overlayImg) return;
+  var hoverTimer = null;
+  var activeTile = null;
+
+  function showPreview(tile) {
+    activeTile = tile;
+    overlayImg.src = tile.dataset.full;
+    overlayImg.alt = tile.dataset.name || "";
+    overlay.classList.add("visible");
+  }
+  function hidePreview() {
+    activeTile = null;
+    overlay.classList.remove("visible");
+  }
+
+  // Fetch-to-blob download: the plain `download` attribute on `.thumb-dl`
+  // is silently ignored by browsers for a cross-origin href (full_url
+  // points at Internet Archive), so a plain click just navigates/opens
+  // the image instead of saving it -- confirmed IA's file-serving
+  // response itself sends `Access-Control-Allow-Origin: *` (checked
+  // against a real item/file, both the archive.org redirect hop and the
+  // resolved ia*.us.archive.org response), so a same-origin-style fetch
+  // is allowed and we can build a real local download from the bytes.
+  // Falls back to opening the image in a new tab if the fetch ever
+  // fails (network error, IA outage, a future file host that doesn't
+  // send the header) -- never leaves the click doing nothing.
+  function downloadFull(link) {
+    var url = link.getAttribute("href");
+    var filename = link.getAttribute("download") || "";
+    link.classList.add("downloading");
+    fetch(url)
+      .then(function(resp) {
+        if (!resp.ok) throw new Error("bad response " + resp.status);
+        return resp.blob();
+      })
+      .then(function(blob) {
+        var blobUrl = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function() { URL.revokeObjectURL(blobUrl); }, 30000);
+      })
+      .catch(function() {
+        window.open(url, "_blank");
+      })
+      .finally(function() {
+        link.classList.remove("downloading");
+      });
+  }
+
+  document.querySelectorAll(".preview-thumb").forEach(function(tile) {
+    // Listen on the TILE (the wrapper around both the image and the
+    // small download icon), not the <img> alone -- the download icon
+    // is a sibling absolutely-positioned on top of the image's corner,
+    // so listening on just the <img> meant the cursor landing on/near
+    // that icon fired a spurious mouseleave (icon is now topmost under
+    // the cursor) right as the dwell timer was about to complete,
+    // resetting it -- which is why the preview only ever appeared
+    // after "repositioning" the mouse. The wrapper's boundary is what
+    // actually matters for "is the pointer over this tile at all".
+    tile.addEventListener("mouseenter", function() {
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(function() { showPreview(tile); }, HOVER_DELAY_MS);
+    });
+    tile.addEventListener("mouseleave", function() {
+      clearTimeout(hoverTimer);
+      hidePreview();
+    });
+
+    // Touch/click: opens immediately, no dwell timer -- there's no
+    // "hover for a second" on a touchscreen to wait for. Also fires
+    // for an ordinary mouse click, which is harmless (the dwell timer
+    // was already about to show the same thing). `.thumb-dl`'s own
+    // click handler below calls stopPropagation(), so a tap on the
+    // download icon reaches only that handler, never this one.
+    tile.addEventListener("click", function() {
+      clearTimeout(hoverTimer);
+      showPreview(tile);
+    });
+  });
+
+  document.querySelectorAll(".thumb-dl").forEach(function(link) {
+    // The icon sits inside the same tile the hover-preview timer
+    // watches (deliberately -- see the tile-level listener comment
+    // above), so moving the cursor toward the icon to click it never
+    // leaves the tile: the dwell timer keeps running and the full
+    // preview overlay was popping up right as/before the click landed.
+    // Cancelling the timer (and hiding an already-shown preview) the
+    // moment the cursor reaches the icon specifically -- not just the
+    // tile generally -- stops that: hovering the icon is a distinct
+    // intent (download) from hovering the image (preview), even though
+    // both live inside the same tile boundary.
+    link.addEventListener("mouseenter", function() {
+      clearTimeout(hoverTimer);
+      hidePreview();
+    });
+    link.addEventListener("click", function(e) {
+      e.preventDefault();
+      e.stopPropagation(); // don't also trigger the tile's own click->showPreview
+      clearTimeout(hoverTimer);
+      hidePreview();
+      downloadFull(link);
+    });
+  });
+
+  // Touch dismissal: `.preview-overlay` is permanently `pointer-events:
+  // none` (see PREVIEW_WIDGET_STYLE), so it can never itself receive a
+  // tap -- a tap anywhere on the page passes through to whatever's
+  // underneath. This is what actually closes the preview on touch: any
+  // click that doesn't belong to the tile currently showing (either a
+  // tap on blank page, or a tap that lands on a different tile, which
+  // that tile's own listener above already handles by opening its own
+  // preview and setting itself as activeTile before this ever runs,
+  // since a listener on the click target itself fires before one on an
+  // ancestor like document) closes whatever's open.
+  document.addEventListener("click", function(e) {
+    if (activeTile && !activeTile.contains(e.target)) {
+      hidePreview();
+    }
+  });
+})();
+
+</script>
+<script>
+
+(function() {
+  var MAX_RETRIES = 2;            // up to 3 attempts total per click
+  var RETRY_BASE_DELAY_MS = 400;  // doubles each retry, plus jitter
+  var CHECK_TIMEOUT_MS = 4000;    // give up on one attempt after this
+  var INDICATOR_DELAY_MS = 220;   // only show "checking" if it's not instant
+
+  function isEligible(a, e) {
+    if (!a || !a.getAttribute("href")) return false;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+    var target = a.getAttribute("target");
+    if (target && target !== "_self") return false;
+    if (a.hasAttribute("download")) return false;
+    var url;
+    try { url = new URL(a.href, window.location.href); } catch (err) { return false; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (url.origin !== window.location.origin) return false;
+    // Fragment-only link on the current document -- nothing to verify.
+    if (url.pathname === window.location.pathname && url.search === window.location.search && url.hash) return false;
+    return true;
+  }
+
+  function checkOnce(url) {
+    var hasAbort = "AbortController" in window;
+    var controller = hasAbort ? new AbortController() : null;
+    var timer = controller ? setTimeout(function() { controller.abort(); }, CHECK_TIMEOUT_MS) : null;
+    return fetch(url, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: controller ? controller.signal : undefined
+    }).then(function(resp) {
+      if (timer) clearTimeout(timer);
+      return resp;
+    }, function(err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
+
+  function verify(url, attemptNum) {
+    return checkOnce(url).then(function(resp) {
+      // A real 404 means the page genuinely isn't there right now --
+      // retrying won't change that, so stop and let it through as-is
+      // rather than delaying an accurate result.
+      if (resp.status === 404) return true;
+      if (!resp.ok && attemptNum < MAX_RETRIES) return retryAfterDelay(url, attemptNum);
+      return true;
+    }).catch(function() {
+      // Network error / timeout / aborted request -- exactly the
+      // transient-hiccup case this exists for. Worth a retry.
+      if (attemptNum < MAX_RETRIES) return retryAfterDelay(url, attemptNum);
+      return true;
+    });
+  }
+
+  function retryAfterDelay(url, attemptNum) {
+    var delay = RETRY_BASE_DELAY_MS * Math.pow(2, attemptNum) + Math.random() * 150;
+    return new Promise(function(resolve) {
+      setTimeout(function() { resolve(verify(url, attemptNum + 1)); }, delay);
+    });
+  }
+
+  var indicatorTimer = null;
+  var indicatorEl = null;
+
+  function ensureIndicatorStyle() {
+    if (document.getElementById("nav-reliability-style")) return;
+    var style = document.createElement("style");
+    style.id = "nav-reliability-style";
+    style.textContent =
+      "@keyframes nav-reliability-sweep{0%{background-position:200% 0}100%{background-position:-200% 0}}" +
+      "#nav-reliability-bar{position:fixed;top:0;left:0;height:3px;width:100%;z-index:99999;" +
+      "background:linear-gradient(90deg,transparent,#9C6B2E,transparent);background-size:200% 100%;" +
+      "animation:nav-reliability-sweep 1s linear infinite;opacity:0.7;pointer-events:none;}";
+    document.head.appendChild(style);
+  }
+
+  function showIndicator() {
+    if (indicatorEl) return;
+    ensureIndicatorStyle();
+    indicatorEl = document.createElement("div");
+    indicatorEl.id = "nav-reliability-bar";
+    indicatorEl.setAttribute("aria-hidden", "true");
+    document.body.appendChild(indicatorEl);
+  }
+
+  function hideIndicator() {
+    if (indicatorTimer) { clearTimeout(indicatorTimer); indicatorTimer = null; }
+    if (indicatorEl) { indicatorEl.remove(); indicatorEl = null; }
+  }
+
+  document.addEventListener("click", function(e) {
+    var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (!isEligible(a, e)) return;
+
+    e.preventDefault();
+    var href = a.href;
+    indicatorTimer = setTimeout(showIndicator, INDICATOR_DELAY_MS);
+
+    verify(href, 0).then(function() {
+      hideIndicator();
+      window.location.href = href;
+    }).catch(function() {
+      // Nothing above should reject, but never leave a click doing
+      // nothing -- fall through to a normal navigation regardless.
+      hideIndicator();
+      window.location.href = href;
+    });
+  }, true);
+})();
+
+(function() {
+  var INDEX_URL = '/The-Home-Scholar-Library/assets/search-index.json?v=20261204-200356';
+  var indexPromise = null;
+
+  function loadIndex() {
+    if (!indexPromise) {
+      indexPromise = fetch(INDEX_URL)
+        .then(function(r) { return r.ok ? r.json() : []; })
+        .catch(function() { return []; });
+    }
+    return indexPromise;
+  }
+
+  function render(results, matches) {
+    results.innerHTML = "";
+    if (!matches.length) {
+      var empty = document.createElement("div");
+      empty.className = "site-search-empty";
+      empty.textContent = "No matches";
+      results.appendChild(empty);
+      return;
+    }
+    matches.slice(0, 20).forEach(function(item) {
+      var a = document.createElement("a");
+      a.className = "site-search-result";
+      a.href = item.url;
+      // Gutenberg Select hits (gs_library_design.md §8): a GS entry's
+      // url is an outgoing gutenberg.org link, not a page on this site --
+      // open in a new tab so a search click never navigates the visitor
+      // away from the site entirely, same as every other outbound link
+      // convention already in play (e.g. meta.yaml link cards).
+      if (item.source === "gs") {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
+      var title = document.createElement("span");
+      title.textContent = item.title;
+      a.appendChild(title);
+      if (item.source === "gs") {
+        var pill = document.createElement("span");
+        pill.className = "site-search-result-gs-pill";
+        pill.textContent = "Gutenberg Select ↗";
+        a.appendChild(pill);
+      }
+      var path = document.createElement("span");
+      path.className = "site-search-result-path";
+      path.textContent = item.path || "";
+      a.appendChild(path);
+      results.appendChild(a);
+    });
+  }
+
+  document.querySelectorAll(".site-search").forEach(function(wrap) {
+    var input = wrap.querySelector(".site-search-input");
+    var results = wrap.querySelector(".site-search-results");
+    if (!input || !results) return;
+
+    input.addEventListener("input", function() {
+      var query = input.value.trim().toLowerCase();
+      if (!query) { results.innerHTML = ""; return; }
+      loadIndex().then(function(idx) {
+        var matches = idx.filter(function(item) {
+          return item.title.toLowerCase().indexOf(query) !== -1;
+        });
+        render(results, matches);
+      });
+    });
+
+    document.addEventListener("click", function(e) {
+      if (!wrap.contains(e.target)) results.innerHTML = "";
+    });
+  });
+})();
+
+</script>
+<script>
+(function() {
+  var IMAGES = [{"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_12a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_12a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_12a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_27a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_27a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_27a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_33a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_33b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_33b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_41a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_41a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_41a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_60a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_60b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_60b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_67a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_67b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_67b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_105a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_105a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_105a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_109a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_109a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_109a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_116a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_116b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_116b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_171a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_171b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_171b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_202a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_202a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_202a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_205a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_205b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_205b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_265a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_265a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_265a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_291a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_291b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_291b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_307a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_307a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_307a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_379a.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379a.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379a.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_379b.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379b.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379b.jpg"}, {"name": "Histoire_des_croisades___abr\u00e9g\u00e9e_[...]Michaud_Joseph-Fran\u00e7ois_bpt6k6543243w_379d.jpg", "full_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/1600px_gallery.zip/1600px_gallery/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379d.jpg", "thumb_url": "https://archive.org/download/home-scholar-archive/Michaud%2C%20Joseph-Francois/History%20of%20the%20Crusades%20-%20Abridged/_thmb.zip/_thmb/Histoire_des_croisades___abr%C3%A9g%C3%A9e_%5B...%5DMichaud_Joseph-Fran%C3%A7ois_bpt6k6543243w_379d.jpg"}];
+  var GALLERY_TITLE = "History of the Crusades - Abridged";
+  var MODE_KEY = "gallery-view-mode-" + location.pathname;
+
+  var grid = document.getElementById("gallery-grid");
+  var slideshow = document.getElementById("gallery-slideshow");
+  var slideshowNav = document.getElementById("slideshow-nav");
+  var autoplayGroup = document.getElementById("autoplay-group");
+  var ssImage = document.getElementById("ss-image");
+  var ssCaption = document.getElementById("ss-caption");
+  var ssIndex = 0;
+
+  // ---- mode toggle (§1.3) --------------------------------------------
+  function applyMode(mode) {
+    grid.hidden = mode !== "grid";
+    slideshow.hidden = mode !== "slideshow";
+    slideshowNav.hidden = mode !== "slideshow";
+    if (autoplayGroup) autoplayGroup.hidden = mode !== "slideshow";
+    // Leaving Slideshow for Grid removes this row's own Auto-play
+    // control, so stop the timer rather than leave it running with
+    // nothing on screen to pause it from (full screen -- reachable
+    // straight from Grid mode -- has its own copy of this control and
+    // is unaffected: the toolbar mode buttons aren't reachable while
+    // full screen's overlay covers them, so this never fires while
+    // full screen's own auto-play is the one running).
+    if (mode !== "slideshow") stopAutoplay();
+    document.querySelectorAll(".mode-toggle-btn").forEach(function(btn) {
+      btn.setAttribute("aria-pressed", btn.dataset.mode === mode ? "true" : "false");
+    });
+    if (mode === "slideshow") showSlide(ssIndex);
+  }
+  document.querySelectorAll(".mode-toggle-btn").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      var mode = btn.dataset.mode;
+      try { localStorage.setItem(MODE_KEY, mode); } catch (e) {}
+      applyMode(mode);
+    });
+  });
+
+  // ---- slideshow (§1.3) -- Prev/Next live in the toolbar (fix: they
+  // used to be inside the image area and visibly shifted position as
+  // portrait/landscape images changed that area's height) -----------
+  function baseName(name) {
+    var i = name.lastIndexOf(".");
+    return i > 0 ? name.slice(0, i) : name;
+  }
+  function showSlide(i) {
+    if (!IMAGES.length) return;
+    ssIndex = (i + IMAGES.length) % IMAGES.length;
+    var img = IMAGES[ssIndex];
+    ssImage.src = img.full_url;
+    ssImage.alt = img.name;
+    ssCaption.textContent = baseName(img.name);
+    // Full screen view mirrors the same index/state -- one source of
+    // truth (ssIndex) for "which image", whether reached via the
+    // regular slideshow's Prev/Next, full screen's edge buttons, or
+    // the keyboard arrows below.
+    if (fsImage) {
+      fsImage.src = img.full_url;
+      fsImage.alt = img.name;
+      fsCaption.textContent = baseName(img.name);
+    }
+  }
+  document.getElementById("ss-prev").addEventListener("click", function() { showSlide(ssIndex - 1); restartAutoplayIfRunning(); });
+  document.getElementById("ss-next").addEventListener("click", function() { showSlide(ssIndex + 1); restartAutoplayIfRunning(); });
+
+  // ---- auto-play (new, BUGLIST fix request) -- round-robins the
+  // slideshow every N seconds. One shared timer/interval-length drives
+  // BOTH this inline control cluster (.autoplay-group, in the toolbar,
+  // Slideshow mode only) and full screen's own mirrored one
+  // (.fs-autoplay-group) -- they already share one image via
+  // showSlide()/ssIndex, so a single autoplayTimer/autoplaySeconds pair
+  // keeps both in sync regardless of which pair of controls (or both)
+  // the visitor has used. Full screen needs its own copy of these
+  // controls rather than reusing the toolbar's: its overlay (z-index
+  // 500) covers the toolbar (z-index 20) entirely, and it's reachable
+  // directly from Grid mode (fullscreen-toggle doesn't require
+  // Slideshow mode first), so the toolbar's controls may not even be
+  // toggled to visible when full screen is opened.
+  var AUTOPLAY_MIN_SECONDS = 1;
+  var AUTOPLAY_MAX_SECONDS = 60;
+  var autoplaySeconds = 4;
+  var autoplayTimer = null;
+  var ssAutoplayBtn = document.getElementById("ss-autoplay-toggle");
+  var ssAutoplaySecondsInput = document.getElementById("ss-autoplay-seconds");
+  var fsAutoplayBtn = document.getElementById("fs-autoplay-toggle");
+  var fsAutoplaySecondsInput = document.getElementById("fs-autoplay-seconds");
+
+  function clampSeconds(n) {
+    n = Math.round(Number(n));
+    if (!isFinite(n) || n < AUTOPLAY_MIN_SECONDS) n = AUTOPLAY_MIN_SECONDS;
+    if (n > AUTOPLAY_MAX_SECONDS) n = AUTOPLAY_MAX_SECONDS;
+    return n;
+  }
+  function updateAutoplayButtons() {
+    var running = !!autoplayTimer;
+    [ssAutoplayBtn, fsAutoplayBtn].forEach(function(btn) {
+      if (!btn) return;
+      btn.setAttribute("aria-pressed", running ? "true" : "false");
+      btn.textContent = running ? "⏸ Pause" : "▶ Auto-play";
+    });
+  }
+  function stopAutoplay() {
+    if (autoplayTimer) { clearInterval(autoplayTimer); autoplayTimer = null; }
+    updateAutoplayButtons();
+  }
+  function startAutoplay() {
+    if (!IMAGES.length) return;
+    if (autoplayTimer) clearInterval(autoplayTimer);
+    autoplayTimer = setInterval(function() { showSlide(ssIndex + 1); }, autoplaySeconds * 1000);
+    updateAutoplayButtons();
+  }
+  function toggleAutoplay() {
+    if (autoplayTimer) stopAutoplay(); else startAutoplay();
+  }
+  // A manual Prev/Next click (either pair of buttons, or the keyboard
+  // arrows below) while auto-playing restarts the interval -- a full
+  // pause-length before the NEXT auto-advance, rather than letting the
+  // already-running timer fire again moments later for a jarring
+  // near-instant double-advance right after a manual click.
+  function restartAutoplayIfRunning() {
+    if (autoplayTimer) startAutoplay();
+  }
+  function setAutoplaySeconds(value) {
+    autoplaySeconds = clampSeconds(value);
+    if (ssAutoplaySecondsInput) ssAutoplaySecondsInput.value = autoplaySeconds;
+    if (fsAutoplaySecondsInput) fsAutoplaySecondsInput.value = autoplaySeconds;
+    restartAutoplayIfRunning();
+  }
+  if (ssAutoplayBtn) ssAutoplayBtn.addEventListener("click", toggleAutoplay);
+  if (fsAutoplayBtn) fsAutoplayBtn.addEventListener("click", toggleAutoplay);
+  if (ssAutoplaySecondsInput) ssAutoplaySecondsInput.addEventListener("change", function() { setAutoplaySeconds(ssAutoplaySecondsInput.value); });
+  if (fsAutoplaySecondsInput) fsAutoplaySecondsInput.addEventListener("change", function() { setAutoplaySeconds(fsAutoplaySecondsInput.value); });
+  // No images at all -- nothing to cycle through; disable rather than
+  // leave a control that does nothing when pressed.
+  if (!IMAGES.length) {
+    [ssAutoplayBtn, fsAutoplayBtn].forEach(function(btn) { if (btn) btn.disabled = true; });
+    [ssAutoplaySecondsInput, fsAutoplaySecondsInput].forEach(function(inp) { if (inp) inp.disabled = true; });
+  }
+
+  var savedMode = "grid";
+  try { savedMode = localStorage.getItem(MODE_KEY) || "grid"; } catch (e) {}
+  applyMode(savedMode);
+
+  // ---- full screen mode -- image only, title on top, Prev/Next pinned
+  // to the extreme screen edges (own CSS, position: fixed -- see
+  // .fs-nav) so navigating never shifts anything, plus keyboard arrow
+  // support. The browser's native Fullscreen API already shows its own
+  // "Press Esc to exit full screen" message, no custom UI needed for
+  // that part. Cross-browser fallbacks since this is a static site that
+  // may be opened in older Safari. -------------------------------------
+  var fsBtn = document.getElementById("fullscreen-toggle");
+  var fsView = document.getElementById("fullscreen-view");
+  var fsImage = document.getElementById("fs-image");
+  var fsCaption = document.getElementById("fs-caption");
+  function fsElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+  }
+  function requestFS(el) {
+    var fn = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
+    if (fn) fn.call(el);
+  }
+  function exitFS() {
+    var fn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+    if (fn) fn.call(document);
+  }
+  function updateFsLabel() {
+    var active = !!fsElement();
+    fsBtn.textContent = active ? "⛶ Exit Full Screen" : "⛶ Full Screen";
+    fsView.hidden = !active;
+    if (active) {
+      showSlide(ssIndex); // sync the fullscreen image/caption on entry
+    } else if (!grid.hidden) {
+      // Left full screen back to a page whose current mode is Grid --
+      // that mode has no visible Auto-play control of its own (see
+      // applyMode()), so don't leave full screen's timer running
+      // invisibly behind it.
+      stopAutoplay();
+    }
+  }
+  fsBtn.addEventListener("click", function() {
+    if (fsElement()) { exitFS(); } else { requestFS(document.documentElement); }
+  });
+  ["fullscreenchange", "webkitfullscreenchange", "msfullscreenchange"].forEach(function(evt) {
+    document.addEventListener(evt, updateFsLabel);
+  });
+  updateFsLabel();
+
+  document.getElementById("fs-prev").addEventListener("click", function() { showSlide(ssIndex - 1); restartAutoplayIfRunning(); });
+  document.getElementById("fs-next").addEventListener("click", function() { showSlide(ssIndex + 1); restartAutoplayIfRunning(); });
+
+  // Keyboard arrows -- only act while actually in full screen, so they
+  // don't hijack arrow-key scrolling/navigation on the rest of the page.
+  document.addEventListener("keydown", function(e) {
+    if (!fsElement()) return;
+    if (e.key === "ArrowLeft") { showSlide(ssIndex - 1); restartAutoplayIfRunning(); }
+    else if (e.key === "ArrowRight") { showSlide(ssIndex + 1); restartAutoplayIfRunning(); }
+  });
+
+  // ---- "download all" -- RETIRED client-side JSZip assembly (§1.1
+  // originally, superseded build_design.md §8.2.6, resolved 2026-09-11):
+  // the two .gallery-downloads links above are now plain <a href> links
+  // to pipeline.gallery_zips' own pre-built <foldername>.zip/_thmb.zip,
+  // already wired up by the preview-widget script's (see the earlier
+  // <script> block above this one -- CAUTION: do not spell its token out
+  // in braces here, that literal substring gets str.replace()'d too, see
+  // this file's own top-of-file CAUTION note) generic
+  // `.thumb-dl` fetch-to-blob click handler (same real-download
+  // behavior every other `.thumb-dl` on the site already has, works
+  // around the cross-origin `download`-attribute-is-ignored problem) --
+  // nothing gallery-page-specific left to wire here. GALLERY_TITLE above
+  // is unused by this block now but stays in the IIFE -- other parts of
+  // this page may still want it (page <title> is set server-side, not
+  // from here, so nothing currently reads it, but it costs nothing to
+  // leave available rather than threading a template change through
+  // just to remove one unused var).
+})();
+</script>
+
+<script>
+
+
+(function() {
+  var KEY = "viewer-theme-gallery";
+  var DEFAULT_THEME = "dark";
+  var PREVIEW_COLORS = null;
+  var BACKGROUND_MODES = null;
+  var btn = document.getElementById("theme-toggle");
+  if (!btn) return;
+  var label = document.getElementById("theme-toggle-label");
+  function labelFor(theme) {
+    return theme === DEFAULT_THEME ? btn.dataset.toAltLabel : btn.dataset.toDefaultLabel;
+  }
+  // Re-invokes the SAME background runtime backgrounds.py's own
+  // init_script already called once on load, against the SAME
+  // #hs-background target/identity -- mirrors
+  // pipeline.webbook_nav.script()'s own applyBackgroundOverride(), just
+  // driven by this toggle instead of that reader-settings panel. A
+  // no-op wherever BACKGROUND_MODES is null (every caller but fbundle)
+  // or the runtime/target genuinely isn't on the page.
+  function applyBackgroundMode(theme) {
+    if (!BACKGROUND_MODES) return;
+    var mode = BACKGROUND_MODES[theme];
+    if (!mode || !window.HomeScholarBackgrounds) return;
+    var target = document.getElementById("hs-background");
+    if (!target) return;
+    var identity = target.dataset.identity;
+    if (!identity) return;
+    var result;
+    try {
+      result = window.HomeScholarBackgrounds.render({
+        target: target,
+        mode: mode,
+        identity: identity,
+        date: new Date().toISOString().slice(0, 10)
+      });
+    } catch (e) { return; }
+    if (result) {
+      var root = document.documentElement.style;
+      if (result.reader) {
+        root.setProperty("--hs-reader-bg", result.reader);
+        root.setProperty("--hs-outer-bg", result.reader);
+      }
+      if (result.ink) root.setProperty("--hs-reader-ink", result.ink);
+    }
+  }
+  function apply(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    label.textContent = labelFor(theme);
+    if (PREVIEW_COLORS) {
+      // colored as a literal preview of the DESTINATION theme (the one
+      // a click will switch to), not the one currently showing.
+      var dest = theme === DEFAULT_THEME ? btn.dataset.alt : btn.dataset.default;
+      var c = PREVIEW_COLORS[dest];
+      if (c) { btn.style.background = c.bg; btn.style.color = c.fg; btn.style.borderColor = c.fg; }
+    }
+    applyBackgroundMode(theme);
+  }
+  // BUG FIX (fbundle init mismatch, 2026-09-12): this used to trust
+  // whatever localStorage held outright ("saved = localStorage.getItem(KEY)
+  // || DEFAULT_THEME"), with no check that the stored value is actually
+  // one of THIS toggle's two known themes (btn.dataset.default/.alt). A
+  // visitor who saved a theme under an earlier identifier -- e.g.
+  // "sepia", fbundle's OWN default_theme value before the 2026-09-11
+  // rename documented on fbundle_viewer_live.html's [data-theme="library"]
+  // rule -- keeps that stale value in localStorage across the rename, so
+  // apply() below was setting data-theme="sepia" on load: a value neither
+  // [data-theme="library"] nor [data-theme="dark"] matches, so every
+  // themed custom property fell back to unset/transparent (the page
+  // rendered in neither mode) while the label, driven by the SAME
+  // mismatch (saved !== DEFAULT_THEME), read "Library mode" -- the button
+  // offering the one theme it wasn't already showing. Clicking it called
+  // apply(btn.dataset.default) and self-healed, which is what made the
+  // bug look click-fixable instead of permanently broken. Validating
+  // against the button's own two real values here (matching the offline
+  // standalone viewer's already-correct `saved === "dark" ? "dark" :
+  // "library"` fallback in templates/fbundle_viewer.html) means an
+  // unrecognized/stale value is discarded in favor of DEFAULT_THEME
+  // instead of being applied verbatim.
+  var saved = DEFAULT_THEME;
+  try {
+    var stored = localStorage.getItem(KEY);
+    if (stored === btn.dataset.default || stored === btn.dataset.alt) saved = stored;
+  } catch (e) {}
+  apply(saved);
+  btn.addEventListener("click", function() {
+    var current = document.documentElement.getAttribute("data-theme") || DEFAULT_THEME;
+    var next = current === btn.dataset.default ? btn.dataset.alt : btn.dataset.default;
+    try { localStorage.setItem(KEY, next); } catch (e) {}
+    apply(next);
+  });
+})();
+
+</script>
+</body>
+</html>
